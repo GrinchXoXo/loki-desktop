@@ -1,0 +1,160 @@
+"""Paced playout buffer + latency governor (desktop port of TelegramCallSink).
+
+The worker answers in ~480 ms bursts plus network jitter. A small queue with
+drop-oldest destroys that (the old Android sink lost ~50 % of audio). Here the
+audio device's own output callback is the pacer: it pulls one 100 ms chunk at
+a time on the sound card clock.
+
+Rules (claude/LOKI_AUDIO_LESSONS.md):
+- start only after a prime (live: 5 chunks ~ 500 ms; recordings: 10);
+- capacity 24 chunks, drop-oldest only above that (counted);
+- silence only on a real underrun (counted), then re-prime;
+- latency governor: if the queue never fell below `slack` chunks during a
+  `window`-tick period (5 s), drop the quietest of the oldest 3 chunks, so a
+  network hiccup does not add permanent delay.
+
+Thread-safe: push() from the network thread, pull() from the audio callback.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections import deque
+from dataclasses import dataclass, asdict
+
+import numpy as np
+
+from .dsp import DEVICE_RATE, rms
+
+CHUNK_MS = 100
+CHUNK_SAMPLES = DEVICE_RATE * CHUNK_MS // 1000  # 4800 @ 48 kHz
+LIVE_PRIME_CHUNKS = 5
+RECORDING_PRIME_CHUNKS = 10
+CAPACITY_CHUNKS = 24
+LIVE_SLACK_CHUNKS = 4
+WINDOW_TICKS = 50  # 50 x 100 ms = 5 s
+
+
+@dataclass
+class PlayoutStats:
+    chunks_in: int = 0
+    chunks_played: int = 0
+    underruns: int = 0
+    dropped_overflow: int = 0
+    dropped_latency: int = 0
+    depth_chunks: int = 0
+    max_depth_chunks: int = 0
+    primed: bool = False
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+class PlayoutBuffer:
+    def __init__(
+        self,
+        prime_chunks: int = LIVE_PRIME_CHUNKS,
+        capacity_chunks: int = CAPACITY_CHUNKS,
+        slack_chunks: int | None = LIVE_SLACK_CHUNKS,
+        window_ticks: int = WINDOW_TICKS,
+        chunk_samples: int = CHUNK_SAMPLES,
+    ):
+        self.prime = prime_chunks
+        self.capacity = capacity_chunks
+        self.slack = slack_chunks  # None disables the governor
+        self.window = window_ticks
+        self.n = chunk_samples
+        self._lock = threading.Lock()
+        self._q: deque[np.ndarray] = deque()
+        self._framing = np.zeros(chunk_samples, dtype=np.float32)
+        self._framing_len = 0
+        self._cur: np.ndarray | None = None
+        self._cur_pos = 0
+        self._primed = False
+        self._gov_ticks = 0
+        self._gov_min = 1 << 30
+        self.stats = PlayoutStats()
+
+    # ---- producer side -------------------------------------------------
+    def push(self, samples: np.ndarray) -> None:
+        samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+        with self._lock:
+            pos = 0
+            while pos < samples.size:
+                take = min(samples.size - pos, self.n - self._framing_len)
+                self._framing[self._framing_len:self._framing_len + take] = samples[pos:pos + take]
+                self._framing_len += take
+                pos += take
+                if self._framing_len == self.n:
+                    self._offer_locked(self._framing.copy())
+                    self._framing_len = 0
+
+    def _offer_locked(self, chunk: np.ndarray) -> None:
+        self.stats.chunks_in += 1
+        self._q.append(chunk)
+        while len(self._q) > self.capacity:
+            self._q.popleft()
+            self.stats.dropped_overflow += 1
+        self.stats.max_depth_chunks = max(self.stats.max_depth_chunks, len(self._q))
+
+    # ---- consumer side (audio callback) --------------------------------
+    def pull(self, frames: int) -> np.ndarray:
+        out = np.empty(frames, dtype=np.float32)
+        filled = 0
+        with self._lock:
+            while filled < frames:
+                if self._cur is None or self._cur_pos >= self._cur.size:
+                    self._cur = self._tick_locked()
+                    self._cur_pos = 0
+                take = min(frames - filled, self._cur.size - self._cur_pos)
+                out[filled:filled + take] = self._cur[self._cur_pos:self._cur_pos + take]
+                self._cur_pos += take
+                filled += take
+            self.stats.depth_chunks = len(self._q)
+            self.stats.primed = self._primed
+        return out
+
+    def _tick_locked(self) -> np.ndarray:
+        if not self._primed:
+            if len(self._q) < self.prime:
+                return np.zeros(self.n, dtype=np.float32)  # still priming: not an underrun
+            self._primed = True
+        if not self._q:
+            self.stats.underruns += 1
+            self._primed = False  # re-prime so the next burst is not chopped again
+            self._reset_governor()
+            return np.zeros(self.n, dtype=np.float32)
+        self._govern_locked()
+        self.stats.chunks_played += 1
+        return self._q.popleft()
+
+    def _govern_locked(self) -> None:
+        if self.slack is None:
+            return
+        self._gov_min = min(self._gov_min, len(self._q))
+        self._gov_ticks += 1
+        if self._gov_ticks < self.window:
+            return
+        if self._gov_min >= self.slack and len(self._q) >= 3:
+            oldest = [self._q[i] for i in range(3)]
+            quietest = min(range(3), key=lambda i: rms(oldest[i]))
+            del self._q[quietest]
+            self.stats.dropped_latency += 1
+        self._reset_governor()
+
+    def _reset_governor(self) -> None:
+        self._gov_ticks = 0
+        self._gov_min = 1 << 30
+
+    def depth_ms(self) -> int:
+        with self._lock:
+            return len(self._q) * CHUNK_MS + (0 if self._cur is None else
+                                              (self._cur.size - self._cur_pos) * 1000 // DEVICE_RATE)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._q.clear()
+            self._framing_len = 0
+            self._cur = None
+            self._primed = False
+            self._reset_governor()

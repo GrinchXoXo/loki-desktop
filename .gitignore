@@ -1,0 +1,15 @@
+_refs/
+_to_delete/
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+node_modules/
+target/
+.env
+*.wav
+*.egg-info/
+.pytest_cache/
+client.json
+engine/loki_engine/client.json

@@ -1,0 +1,19 @@
+[project]
+name = "loki-engine"
+version = "0.1.0"
+description = "Loki Desktop engine sidecar (audio I/O, cloud client, playout)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "sounddevice>=0.5", "websockets>=13", "keyring>=25"]
+
+[project.scripts]
+loki-engine = "loki_engine.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["loki_engine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
