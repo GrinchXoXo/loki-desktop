@@ -34,13 +34,13 @@ def _make_auth():
     return FirebaseAuth(load_client_config())
 
 
-def _make_api():
+def _make_api(client: str = "desktop"):
     from .api import LokiApi
 
     cfg = load_client_config()
     from .auth import FirebaseAuth
 
-    return LokiApi(cfg, FirebaseAuth(cfg))
+    return LokiApi(cfg, FirebaseAuth(cfg), client=client)
 
 
 def cmd_devices(a):
@@ -202,6 +202,58 @@ def cmd_run(a):
     _run_async(lambda: CloudSession(api, voice_id, p, on_event=_printer))
 
 
+def cmd_obs(a):
+    """Loki for OBS: wait for the OBS plugin and convert whatever it sends."""
+    from .bridge import ObsBridge
+    from .session import CloudSession
+
+    api = _make_api(client="obs")
+    api.bootstrap()  # fails fast with a clear message if not signed in
+    voice_id = _resolve_voice(api, a.voice) if a.voice else None
+
+    def make_session(vid, pipe, on_event):
+        return CloudSession(api, vid, pipe, on_event=on_event)
+
+    def printer(e):
+        if e.get("type") == "stats":
+            _printer(e)
+        elif "text" in e:
+            _p("\n" + e["text"])
+
+    bridge = ObsBridge(make_session, api.list_voices, voice_id, on_event=printer, port=a.port)
+    _p("Loki for OBS. Leave this window open while you stream or call. Ctrl+C to quit.")
+    _run_bridge(bridge)
+
+
+def _run_bridge(bridge):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    stop = asyncio.Event()
+
+    def on_sigint(*_):
+        loop.call_soon_threadsafe(stop.set)
+
+    signal.signal(signal.SIGINT, on_sigint)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, on_sigint)
+
+    async def main():
+        async def heartbeat():
+            while not stop.is_set():
+                await asyncio.sleep(0.2)
+        hb = asyncio.create_task(heartbeat())
+        try:
+            await bridge.run(stop)
+        finally:
+            hb.cancel()
+
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.close()
+    _p("\nLoki for OBS stopped. OBS now gets silence from the Loki filter.")
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="loki-engine", description=f"Loki Desktop engine {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -230,6 +282,10 @@ def build_parser():
     audio_args(r)
     r.add_argument("--voice", required=True, help="voice id or name (see: loki-engine voices)")
     r.set_defaults(fn=cmd_run)
+    o = sub.add_parser("obs", help="Loki for OBS: serve the OBS plugin (cloud conversion, billed per minute)")
+    o.add_argument("--voice", default=None, help="starting voice id or name (you can change it in OBS)")
+    o.add_argument("--port", type=int, default=0, help="local port (default: any free port, written to engine.json)")
+    o.set_defaults(fn=cmd_obs)
     return ap
 
 
