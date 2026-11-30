@@ -1,0 +1,33 @@
+# Builds the Loki Voice OBS plugin on GitHub's Windows machines, so nobody needs
+# Visual Studio locally. Download the "loki-voice-obs-windows" artifact from the run page.
+name: OBS plugin (Windows)
+on:
+  push:
+    paths: ["obs/**", ".github/workflows/obs-plugin.yml"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: obs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache OBS sources and deps
+        uses: actions/cache@v4
+        with:
+          path: obs/.deps
+          key: obs-deps-${{ hashFiles('obs/buildspec.json') }}
+      - name: Configure
+        run: cmake --preset windows-x64
+      - name: Build
+        run: cmake --build --preset windows-x64 --config RelWithDebInfo
+      - name: Package
+        run: cmake --install build_x64 --prefix release/RelWithDebInfo --config RelWithDebInfo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loki-voice-obs-windows
+          path: obs/release/RelWithDebInfo
+          if-no-files-found: error

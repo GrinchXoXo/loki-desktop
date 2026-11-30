@@ -18,7 +18,15 @@ Turn the filter off to use your normal mic.
 
 ## Build (Windows)
 
-Needs Visual Studio 2022 (Desktop C++), CMake 3.28+, Git.
+**No local tools needed (recommended):** push the repo to GitHub. The `OBS plugin (Windows)`
+workflow builds the DLL on GitHub's Windows machines; download the `loki-voice-obs-windows`
+artifact from the run page (~1 MB) and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File obs\tools\install.ps1 -FromZip "$HOME\Downloads\loki-voice-obs-windows.zip"
+```
+
+**Local build** (needs Visual Studio 2022 C++ Build Tools, CMake 3.28+, Git):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File obs\tools\build.ps1
