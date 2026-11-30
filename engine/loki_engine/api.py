@@ -67,15 +67,19 @@ _STATUS_TEXT = {
 
 
 class LokiApi:
-    def __init__(self, cfg: ClientConfig, auth: FirebaseAuth):
+    def __init__(self, cfg: ClientConfig, auth: FirebaseAuth, client: str = "desktop"):
         self.cfg = cfg
         self.auth = auth
         self._device = device_hash()
+        # Tells the server which Loki product made the call (desktop | obs), so
+        # the admin console can split users, minutes and revenue by product.
+        self.client = client
 
     def _call(self, method: str, path: str, body=None, timeout: float = 30.0, _retry_auth=True):
         headers = {
             "Authorization": f"Bearer {self.auth.id_token()}",
             "X-Loki-Device": self._device,
+            "X-Loki-Client": self.client,
         }
         r = http.request(method, self.cfg.api + path.lstrip("/"), json_body=body, headers=headers, timeout=timeout)
         if r.status == 401 and _retry_auth:

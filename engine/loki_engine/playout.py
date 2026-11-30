@@ -5,13 +5,18 @@ drop-oldest destroys that (the old Android sink lost ~50 % of audio). Here the
 audio device's own output callback is the pacer: it pulls one 100 ms chunk at
 a time on the sound card clock.
 
-Rules (claude/LOKI_AUDIO_LESSONS.md):
+Rules (claude/LOKI_AUDIO_LESSONS.md), v2 = the Android call sink after the
+25-26 Nov pop fixes:
 - start only after a prime (live: 5 chunks ~ 500 ms; recordings: 10);
-- capacity 24 chunks, drop-oldest only above that (counted);
-- silence only on a real underrun (counted), then re-prime;
+- capacity 48 chunks for live audio, drop-oldest only above that (counted);
+- silence only on a real underrun (counted), then re-prime to just 2 chunks
+  (not the full prime), and fade the next chunk in over 10 ms (no click);
 - latency governor: if the queue never fell below `slack` chunks during a
-  `window`-tick period (5 s), drop the quietest of the oldest 3 chunks, so a
-  network hiccup does not add permanent delay.
+  `window`-tick period (2 s), drop the quietest of the oldest 3 chunks, but
+  ONLY if it is quiet (a pause). Dropping speech cut 100 ms out of words:
+  the "rushed", popping sound. With no quiet chunk near the head, wait.
+- Before the first prime the output is silence: callers rely on this to keep
+  the real voice muted until converted audio arrives.
 
 Thread-safe: push() from the network thread, pull() from the audio callback.
 """
@@ -24,15 +29,18 @@ from dataclasses import dataclass, asdict
 
 import numpy as np
 
-from .dsp import DEVICE_RATE, rms
+from .dsp import DEVICE_RATE
 
 CHUNK_MS = 100
 CHUNK_SAMPLES = DEVICE_RATE * CHUNK_MS // 1000  # 4800 @ 48 kHz
 LIVE_PRIME_CHUNKS = 5
 RECORDING_PRIME_CHUNKS = 10
-CAPACITY_CHUNKS = 24
+CAPACITY_CHUNKS = 48
 LIVE_SLACK_CHUNKS = 4
-WINDOW_TICKS = 50  # 50 x 100 ms = 5 s
+WINDOW_TICKS = 20  # 20 x 100 ms = 2 s
+REPRIME_CHUNKS = 2
+FADE_SAMPLES = 480  # 10 ms @ 48 kHz
+QUIET_MEAN_ABS = 330 / 32768  # mean |sample| of a pause (Android: 330 on int16)
 
 
 @dataclass
@@ -71,6 +79,8 @@ class PlayoutBuffer:
         self._cur: np.ndarray | None = None
         self._cur_pos = 0
         self._primed = False
+        self._ever_primed = False
+        self._need_fade = False
         self._gov_ticks = 0
         self._gov_min = 1 << 30
         self.stats = PlayoutStats()
@@ -116,17 +126,26 @@ class PlayoutBuffer:
 
     def _tick_locked(self) -> np.ndarray:
         if not self._primed:
-            if len(self._q) < self.prime:
-                return np.zeros(self.n, dtype=np.float32)  # still priming: not an underrun
+            need = min(REPRIME_CHUNKS, self.prime) if self._ever_primed else self.prime
+            if len(self._q) < need:
+                return np.zeros(self.n, dtype=np.float32)  # priming / re-priming: silence, not an underrun
             self._primed = True
+            self._ever_primed = True
         if not self._q:
             self.stats.underruns += 1
-            self._primed = False  # re-prime so the next burst is not chopped again
+            self._primed = False  # re-prime (2 chunks) so the next burst is not chopped again
+            self._need_fade = True
             self._reset_governor()
             return np.zeros(self.n, dtype=np.float32)
         self._govern_locked()
         self.stats.chunks_played += 1
-        return self._q.popleft()
+        chunk = self._q.popleft()
+        if self._need_fade:
+            self._need_fade = False
+            chunk = chunk.copy()
+            k = min(FADE_SAMPLES, chunk.size)
+            chunk[:k] *= np.arange(1, k + 1, dtype=np.float32) / (k + 1)
+        return chunk
 
     def _govern_locked(self) -> None:
         if self.slack is None:
@@ -135,11 +154,13 @@ class PlayoutBuffer:
         self._gov_ticks += 1
         if self._gov_ticks < self.window:
             return
-        if self._gov_min >= self.slack and len(self._q) >= 3:
-            oldest = [self._q[i] for i in range(3)]
-            quietest = min(range(3), key=lambda i: rms(oldest[i]))
-            del self._q[quietest]
-            self.stats.dropped_latency += 1
+        if self._gov_min > self.slack and len(self._q) >= 1:
+            head = [self._q[i] for i in range(min(3, len(self._q)))]
+            energy = [float(np.mean(np.abs(c[::8]))) for c in head]
+            i = int(np.argmin(energy))
+            if energy[i] <= QUIET_MEAN_ABS:
+                del self._q[i]
+                self.stats.dropped_latency += 1
         self._reset_governor()
 
     def _reset_governor(self) -> None:

@@ -29,6 +29,7 @@ from typing import Callable
 
 import numpy as np
 
+from . import codec
 from .api import ApiError, LokiApi, SessionGrant
 from .audio_io import Capture, Device, Playback
 from .dsp import ENGINE_RATE, Decimator, Interpolator, float_to_pcm16, pcm16_to_float
@@ -120,8 +121,9 @@ class Pipeline:
         f, self._frame = self._frame[:ENGINE_CHUNK], self._frame[ENGINE_CHUNK:]
         return f
 
-    def deliver(self, pcm16k: np.ndarray):
-        y = self.interp.process(pcm16k)
+    def deliver(self, pcm: np.ndarray, rate: int = ENGINE_RATE):
+        """Converted audio from the worker: 16 kHz (PCM / libopus) or already 48 kHz (PyAV Opus)."""
+        y = self.interp.process(pcm) if rate == ENGINE_RATE else np.asarray(pcm, dtype=np.float32)
         self.out_buf.push(y)
         if self.mon_buf is not None:
             self.mon_buf.push(y)
@@ -168,6 +170,8 @@ class CloudSession:
         self._last_rx = 0.0
         self._last_server_latency_ms = 0.0
         self._metrics: dict = {}
+        self._enc: codec.Encoder | None = None
+        self._dec: codec.Decoder | None = None
 
     async def run(self, stop: asyncio.Event) -> Summary:
         import websockets
@@ -201,6 +205,9 @@ class CloudSession:
                     "session_id": g.session_id, "voice_id": self.voice_id, "reference_audio_path": "",
                     **({"reference_audio_url": g.reference_audio_url} if g.reference_audio_url else {}),
                     "sample_rate": ENGINE_RATE, "config": {"device": "cpu", "model": "120ms"},
+                    # Same audio link as the phone app: Opus 32 kbit/s, else PCM16.
+                    **({"audio_encodings": [codec.ENCODING], "audio_encoding": codec.ENCODING,
+                        "audio_bitrate": codec.CALL_BITRATE} if codec.backend() else {}),
                     **({"limit_ticket": g.limit_ticket} if g.limit_ticket else {}),
                 }}))
                 rx = asyncio.create_task(self._receiver(ws, started, ended, stop))
@@ -267,12 +274,18 @@ class CloudSession:
                 t = msg.get("type")
                 p = msg.get("payload") or {}
                 if t == "session_started":
+                    if p.get("audio_encoding") == codec.ENCODING and codec.backend():
+                        self._enc, self._dec = codec.Encoder(codec.CALL_BITRATE), codec.Decoder()
+                    self.emit({"type": "status", "text": f"Audio link: {'Opus' if self._enc else 'PCM'}"})
                     started.set()
                 elif t == "audio_chunk":
-                    pcm = base64.b64decode(p.get("pcm_data", ""))
-                    x = pcm16_to_float(pcm)
-                    self.p.deliver(x)
-                    self._accounted_samples += x.size
+                    raw_b = base64.b64decode(p.get("pcm_data", ""))
+                    if p.get("encoding") == codec.ENCODING and self._dec is not None:
+                        x, rate = self._dec.decode(raw_b), self._dec.rate
+                    else:
+                        x, rate = pcm16_to_float(raw_b), ENGINE_RATE
+                    self.p.deliver(x, rate)
+                    self._accounted_samples += x.size * ENGINE_RATE // rate
                     self._last_rx = time.monotonic()
                     self._last_server_latency_ms = float(p.get("total_latency_ms") or 0)
                     self.summary.chunks_back += 1
@@ -311,9 +324,14 @@ class CloudSession:
             if outstanding >= STALL_OUTSTANDING_SAMPLES and now - self._last_rx >= STALL_SILENCE_S:
                 self.summary.throttled += 1
                 continue
+            pcm = float_to_pcm16(frame)
             payload = {"session_id": session_id, "sequence_number": seq,
-                       "timestamp_us": int((now - t0) * 1e6), "sample_rate": ENGINE_RATE, "channels": 1,
-                       "pcm_data": base64.b64encode(float_to_pcm16(frame)).decode()}
+                       "timestamp_us": int((now - t0) * 1e6), "sample_rate": ENGINE_RATE, "channels": 1}
+            if self._enc is not None:
+                payload["encoding"] = codec.ENCODING
+                payload["pcm_data"] = base64.b64encode(self._enc.encode(pcm)).decode()
+            else:
+                payload["pcm_data"] = base64.b64encode(pcm).decode()
             try:
                 await ws.send(json.dumps({"type": "audio_chunk", "payload": payload}))
             except Exception:
