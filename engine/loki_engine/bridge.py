@@ -28,6 +28,7 @@ Wire format (little endian), see shared/protocol/obs-bridge.md:
 from __future__ import annotations
 
 import asyncio
+import threading
 import json
 import os
 import secrets
@@ -87,7 +88,9 @@ class BridgePipeline:
     def __init__(self, prime_chunks: int = LIVE_PRIME_CHUNKS, slack_chunks: int = LIVE_SLACK_CHUNKS):
         self.dec = Decimator()
         self.interp = Interpolator()
-        self.out_buf = PlayoutBuffer(prime_chunks=prime_chunks, slack_chunks=slack_chunks)
+        # Hard cap on queued audio: prime + slack + 2 chunks (700 ms on the default "low" setting).
+        self.out_buf = PlayoutBuffer(prime_chunks=prime_chunks, slack_chunks=slack_chunks,
+                                     max_lag_chunks=prime_chunks + slack_chunks + 2)
         self.queue: asyncio.Queue | None = None
         self.capturing = False
         self._frame = np.zeros(0, dtype=np.float32)
@@ -159,6 +162,12 @@ class ObsBridge:
         self._send(jframe(STATUS, self.state))
 
     def _send(self, data: bytes):
+        loop = getattr(self, "_loop", None)
+        if loop is not None and threading.get_ident() != self._loop_thread:
+            # Called from a worker thread (e.g. the "waking up" callback): hop onto the event loop.
+            # Writing a transport off-thread trips an AssertionError in Windows' proactor loop.
+            loop.call_soon_threadsafe(self._send, data)
+            return
         w = self._writer
         if w is not None and not w.is_closing():
             try:
@@ -168,6 +177,7 @@ class ObsBridge:
 
     # ---- server ---------------------------------------------------------
     async def run(self, stop: asyncio.Event):
+        self._loop, self._loop_thread = asyncio.get_running_loop(), threading.get_ident()
         server = await asyncio.start_server(self._client, self.host, self.port)
         self.port = server.sockets[0].getsockname()[1]
         path = write_engine_file(self.port, self.token)

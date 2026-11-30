@@ -15,6 +15,10 @@ Rules (claude/LOKI_AUDIO_LESSONS.md), v2 = the Android call sink after the
   `window`-tick period (2 s), drop the quietest of the oldest 3 chunks, but
   ONLY if it is quiet (a pause). Dropping speech cut 100 ms out of words:
   the "rushed", popping sound. With no quiet chunk near the head, wait.
+- lag cap (v3, 30 Nov, OBS test showed 4 s of queue after network hiccups):
+  when the queue is well above `slack`, check every 0.5 s instead of 2 s
+  (still quiet chunks only); and above `max_lag` chunks drop the oldest audio
+  outright, speech or not, then fade in. A short cut beats seconds of delay.
 - Before the first prime the output is silence: callers rely on this to keep
   the real voice muted until converted audio arrives.
 
@@ -40,6 +44,8 @@ LIVE_SLACK_CHUNKS = 4
 WINDOW_TICKS = 20  # 20 x 100 ms = 2 s
 REPRIME_CHUNKS = 2
 FADE_SAMPLES = 480  # 10 ms @ 48 kHz
+FAST_EXCESS_CHUNKS = 3  # this far above slack: govern every 0.5 s, not every 2 s
+FAST_WINDOW_TICKS = 5
 QUIET_MEAN_ABS = 330 / 32768  # mean |sample| of a pause (Android: 330 on int16)
 
 
@@ -66,12 +72,14 @@ class PlayoutBuffer:
         slack_chunks: int | None = LIVE_SLACK_CHUNKS,
         window_ticks: int = WINDOW_TICKS,
         chunk_samples: int = CHUNK_SAMPLES,
+        max_lag_chunks: int | None = None,
     ):
         self.prime = prime_chunks
         self.capacity = capacity_chunks
         self.slack = slack_chunks  # None disables the governor
         self.window = window_ticks
         self.n = chunk_samples
+        self.max_lag = max_lag_chunks  # None disables the hard cap
         self._lock = threading.Lock()
         self._q: deque[np.ndarray] = deque()
         self._framing = np.zeros(chunk_samples, dtype=np.float32)
@@ -150,9 +158,17 @@ class PlayoutBuffer:
     def _govern_locked(self) -> None:
         if self.slack is None:
             return
+        if self.max_lag is not None and len(self._q) > self.max_lag:
+            while len(self._q) > self.max_lag:  # hard cap: cut the oldest audio, then fade in
+                self._q.popleft()
+                self.stats.dropped_latency += 1
+            self._need_fade = True
+            self._reset_governor()
+            return
         self._gov_min = min(self._gov_min, len(self._q))
         self._gov_ticks += 1
-        if self._gov_ticks < self.window:
+        far_behind = self._gov_min > self.slack + FAST_EXCESS_CHUNKS
+        if self._gov_ticks < (min(FAST_WINDOW_TICKS, self.window) if far_behind else self.window):
             return
         if self._gov_min > self.slack and len(self._q) >= 1:
             head = [self._q[i] for i in range(min(3, len(self._q)))]

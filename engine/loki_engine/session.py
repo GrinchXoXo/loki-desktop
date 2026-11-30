@@ -33,7 +33,7 @@ from . import codec
 from .api import ApiError, LokiApi, SessionGrant
 from .audio_io import Capture, Device, Playback
 from .dsp import ENGINE_RATE, Decimator, Interpolator, float_to_pcm16, pcm16_to_float
-from .playout import LIVE_PRIME_CHUNKS, PlayoutBuffer
+from .playout import LIVE_SLACK_CHUNKS, LIVE_PRIME_CHUNKS, PlayoutBuffer
 
 ENGINE_CHUNK = 2560  # 160 ms @ 16 kHz
 STALL_OUTSTANDING_SAMPLES = 4 * ENGINE_RATE  # >= 4 s in flight ...
@@ -94,7 +94,7 @@ class Pipeline:
                  prime_chunks: int = LIVE_PRIME_CHUNKS, monitor_gain: float = 1.0):
         self.dec = Decimator()
         self.interp = Interpolator()
-        self.out_buf = PlayoutBuffer(prime_chunks=prime_chunks)
+        self.out_buf = PlayoutBuffer(prime_chunks=prime_chunks, max_lag_chunks=prime_chunks + LIVE_SLACK_CHUNKS + 2)
         self.mon_buf = PlayoutBuffer(prime_chunks=prime_chunks) if monitor_dev else None
         self.in_dev = in_dev
         self.playback = Playback(out_dev, self.out_buf)
