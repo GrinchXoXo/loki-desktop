@@ -202,6 +202,12 @@ def cmd_run(a):
     _run_async(lambda: CloudSession(api, voice_id, p, on_event=_printer))
 
 
+# (prime chunks, governor slack chunks); 1 chunk = 100 ms of audio.
+# normal: safest, fewest dropouts. low: ~0.3 s less delay, occasional gaps on a shaky network.
+# lowest: ~0.5 s less delay, expect small gaps; for a good wired connection.
+LATENCY_PRESETS = {"normal": (5, 4), "low": (3, 2), "lowest": (2, 1)}
+
+
 def cmd_obs(a):
     """Loki for OBS: wait for the OBS plugin and convert whatever it sends."""
     from .bridge import ObsBridge
@@ -220,7 +226,12 @@ def cmd_obs(a):
         elif "text" in e:
             _p("\n" + e["text"])
 
-    bridge = ObsBridge(make_session, api.list_voices, voice_id, on_event=printer, port=a.port)
+    prime, slack = LATENCY_PRESETS[a.latency]
+    prime = a.prime if a.prime is not None else prime
+    slack = a.slack if a.slack is not None else slack
+    bridge = ObsBridge(make_session, api.list_voices, voice_id, on_event=printer, port=a.port,
+                       prime_chunks=prime, slack_chunks=slack)
+    _p(f"Delay setting: {a.latency} (start buffer {prime * 100} ms, keeps at most ~{slack * 100} ms spare).")
     _p("Loki for OBS. Leave this window open while you stream or call. Ctrl+C to quit.")
     _run_bridge(bridge)
 
@@ -285,6 +296,10 @@ def build_parser():
     o = sub.add_parser("obs", help="Loki for OBS: serve the OBS plugin (cloud conversion, billed per minute)")
     o.add_argument("--voice", default=None, help="starting voice id or name (you can change it in OBS)")
     o.add_argument("--port", type=int, default=0, help="local port (default: any free port, written to engine.json)")
+    o.add_argument("--latency", choices=sorted(LATENCY_PRESETS), default="low",
+                   help="delay vs smoothness: normal (smoothest), low (default), lowest (least delay)")
+    o.add_argument("--prime", type=int, default=None, help="advanced: start buffer in 100 ms chunks")
+    o.add_argument("--slack", type=int, default=None, help="advanced: max spare buffer in 100 ms chunks")
     o.set_defaults(fn=cmd_obs)
     return ap
 

@@ -40,7 +40,7 @@ import numpy as np
 
 from .config import VERSION, loki_home
 from .dsp import DEVICE_RATE, ENGINE_RATE, Decimator, Interpolator
-from .playout import LIVE_PRIME_CHUNKS, PlayoutBuffer
+from .playout import LIVE_PRIME_CHUNKS, LIVE_SLACK_CHUNKS, PlayoutBuffer
 
 HDR = struct.Struct("<2sBBI")
 MAGIC = b"LK"
@@ -84,10 +84,10 @@ async def read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
 class BridgePipeline:
     """Pipeline (see session.Pipeline) whose mic is OBS and whose speaker is OBS."""
 
-    def __init__(self, prime_chunks: int = LIVE_PRIME_CHUNKS):
+    def __init__(self, prime_chunks: int = LIVE_PRIME_CHUNKS, slack_chunks: int = LIVE_SLACK_CHUNKS):
         self.dec = Decimator()
         self.interp = Interpolator()
-        self.out_buf = PlayoutBuffer(prime_chunks=prime_chunks)
+        self.out_buf = PlayoutBuffer(prime_chunks=prime_chunks, slack_chunks=slack_chunks)
         self.queue: asyncio.Queue | None = None
         self.capturing = False
         self._frame = np.zeros(0, dtype=np.float32)
@@ -134,7 +134,8 @@ class ObsBridge:
 
     def __init__(self, make_session: Callable[[str, BridgePipeline, Callable], object], voices: Callable[[], list],
                  voice_id: str | None, on_event: Callable[[dict], None] = lambda e: None,
-                 rate: int = DEVICE_RATE, host: str = "127.0.0.1", port: int = 0):
+                 rate: int = DEVICE_RATE, host: str = "127.0.0.1", port: int = 0,
+                 prime_chunks: int = LIVE_PRIME_CHUNKS, slack_chunks: int = LIVE_SLACK_CHUNKS):
         self.make_session = make_session
         self.list_voices = voices
         self.voice_id = voice_id
@@ -142,7 +143,7 @@ class ObsBridge:
         self.rate = rate
         self.host, self.port = host, port
         self.token = secrets.token_hex(16)
-        self.pipe = BridgePipeline()
+        self.pipe = BridgePipeline(prime_chunks, slack_chunks)
         self.state = {"state": "off", "text": "Loki is off. Your mic is muted.", "voice_id": voice_id, "minutes_left": None}
         self._writer: asyncio.StreamWriter | None = None
         self._last_audio = 0.0
