@@ -4,6 +4,7 @@ import asyncio
 import json
 
 import numpy as np
+from conftest import Pacer
 import pytest
 
 from loki_engine import bridge as B
@@ -39,11 +40,12 @@ class Plugin:
 
     async def stream(self, seconds, amp=0.3):
         t = np.arange(480) / 48000
+        pace = Pacer(0.01)
         for i in range(int(seconds * 100)):
             x = amp * np.sin(2 * np.pi * 300 * (t + i * 0.01))
             self.w.write(B.frame(B.AUDIO, (x * 32767).astype("<i2").tobytes()))
             await self.w.drain()
-            await asyncio.sleep(0.01)
+            await pace.tick()
 
 
 async def scenario(tmp_path, monkeypatch, bad_token=False):

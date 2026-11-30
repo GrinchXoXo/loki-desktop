@@ -103,6 +103,9 @@ def backend() -> str | None:
     """'libopus', 'pyav' or None (no Opus: use PCM16)."""
     if os.environ.get("LOKI_NO_OPUS"):
         return None
+    forced = os.environ.get("LOKI_OPUS_BACKEND")  # tests / debugging: "pyav" or "libopus"
+    if forced == "pyav":
+        return "pyav" if _have_av() else None
     if _load_lib() is not None:
         return "libopus"
     if _have_av():

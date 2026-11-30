@@ -5,6 +5,7 @@ import base64
 import json
 
 import numpy as np
+from conftest import Pacer
 import pytest
 
 from loki_engine.api import CompleteInfo, SessionGrant
@@ -27,8 +28,9 @@ class FakePipeline(Pipeline):
 
     def start_output(self):
         async def pull():
+            pace = Pacer(0.01)
             while True:
-                await asyncio.sleep(0.01)
+                await pace.tick()
                 self.played.append(self.out_buf.pull(480))
         self._tasks.append(asyncio.ensure_future(pull()))
 
@@ -39,8 +41,9 @@ class FakePipeline(Pipeline):
 
         async def feed():
             i = 0
+            pace = Pacer(0.01)
             while True:
-                await asyncio.sleep(0.01)
+                await pace.tick()
                 self.queue.put_nowait(sig[i:i + 480])
                 i += 480
         self._tasks.append(asyncio.ensure_future(feed()))
