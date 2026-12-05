@@ -6,6 +6,7 @@
   loki-engine signout
   loki-engine whoami                          account + minutes
   loki-engine voices                          list your voices
+  loki-engine voice-add [--name N] [--file F] add your own voice: record 55 s here, or use an audio file
   loki-engine loopback [--in MIC] [--out "CABLE Input"] [--monitor DEV]
                                               no cloud: hear your own (delayed) mic through the full path
   loki-engine run --voice ID|NAME [--in MIC] [--out "CABLE Input"] [--monitor DEV]
@@ -105,6 +106,85 @@ def cmd_whoami(a):
 def cmd_voices(a):
     for v in _make_api().list_voices():
         _p(f"{v.id}  {v.name:<28} {v.owner_type:<8} {v.status}")
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    try:
+        v = input(prompt).strip()
+    except EOFError:
+        v = ""
+    return v or default
+
+
+def _yes(prompt: str, default: bool = True) -> bool:
+    v = _ask(prompt + (" [Y/n] " if default else " [y/N] ")).lower()
+    return default if not v else v.startswith("y")
+
+
+def cmd_voice_add(a):
+    """Guided "add a voice" for plugin-only users (same server endpoint as the phone app)."""
+    from . import voiceprep as vp
+    from .audio_io import find_device
+
+    api = _make_api(client="obs" if a.obs else "desktop")
+    existing = api.list_voices()  # also proves we're signed in
+    _p("\nAdd a Loki voice\n================")
+    _p("Loki learns a voice from 45-60 seconds of clear speech: one person, no music, a quiet room.")
+    _p("Only use your own voice, or a voice you have permission to use.\n")
+    name = a.name or _ask("Name for this voice (e.g. My voice): ", "My voice")
+    if any(v.name.lower() == name.lower() for v in existing):
+        _p(f"Note: you already have a voice called '{name}'. This adds another one.")
+
+    path = a.file
+    if not path and not a.record:
+        choice = _ask("\n  1  Record now with your microphone (about 1 minute)\n  2  Use an audio file (wav, mp3, m4a...)\n\nChoose 1 or 2: ", "1")
+        if choice.strip() == "2":
+            path = _ask("Drag the file into this window (or paste its path), then press Enter:\n").strip('"').strip("'")
+
+    while True:
+        try:
+            if path:
+                samples, rate = vp.load_file(path)
+                src_type = "UPLOAD"
+            else:
+                mic = find_device(a.inp, "input")
+                _p(f"\nMicrophone: {mic.name}")
+                _p("\n" + vp.READING_SCRIPT)
+                _ask(f"Press Enter, wait for 'Go', then read for {vp.RECORD_SECONDS} seconds... ")
+                for n in (3, 2, 1):
+                    _p(f"  {n}")
+                    import time as _t
+                    _t.sleep(1)
+                _p("  Go!")
+
+                def tick(el, lvl):
+                    bar = "#" * min(30, int(lvl * 300))
+                    sys.stdout.write(f"\r  {int(el):>2}/{vp.RECORD_SECONDS}s  {bar:<30}")
+                    sys.stdout.flush()
+
+                samples, rate = vp.record(vp.RECORD_SECONDS, mic.index, tick)
+                _p("\n  Done.")
+                src_type = "RECORDED"
+            prepared = vp.prepare(samples, rate)
+        except vp.VoicePrepError as e:
+            _p(f"\n{e}")
+            if path or not _yes("Try recording again?"):
+                raise SystemExit(2)
+            continue
+        _p(f"\nReady: {prepared.seconds:.0f} s of speech.")
+        if _yes("Play it back first?", default=not path):
+            try:
+                vp.play(prepared.wav)
+            except Exception as e:  # playback is optional
+                _p(f"(Couldn't play it back: {e})")
+        if a.yes or _yes(f"Upload it as '{name}'?"):
+            break
+        if path or not _yes("Record again?"):
+            _p("Nothing uploaded.")
+            return
+    v = api.create_voice(name, prepared.wav, src_type)
+    _p(f"\nAdded '{v.name}' ({v.status or 'ready'}).")
+    _p("In OBS: open the Loki Voice filter and click 'Refresh status'; the new voice is in the list within 30 s.")
 
 
 def _resolve_voice(api, spec: str) -> str:
@@ -276,6 +356,14 @@ def build_parser():
     sub.add_parser("signout").set_defaults(fn=cmd_signout)
     sub.add_parser("whoami").set_defaults(fn=cmd_whoami)
     sub.add_parser("voices").set_defaults(fn=cmd_voices)
+    va = sub.add_parser("voice-add", help="add your own voice: record it here or use an audio file")
+    va.add_argument("--name", default=None)
+    va.add_argument("--file", default=None, help="audio file (wav, mp3, m4a, ...); 45-60 s of one person speaking")
+    va.add_argument("--record", action="store_true", help="skip the menu and record from the mic")
+    va.add_argument("--in", dest="inp", default=None, help="mic: index or name part (default: Windows default mic)")
+    va.add_argument("--yes", action="store_true", help="upload without asking")
+    va.add_argument("--obs", action="store_true", help=argparse.SUPPRESS)
+    va.set_defaults(fn=cmd_voice_add)
 
     def audio_args(s):
         s.add_argument("--in", dest="inp", default=None, help="mic: index or name part (default: Windows default mic)")

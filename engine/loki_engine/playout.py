@@ -89,6 +89,8 @@ class PlayoutBuffer:
         self._primed = False
         self._ever_primed = False
         self._need_fade = False
+        self._splice = _Splice()
+        self._last_out = (0.0, 0.0)
         self._gov_ticks = 0
         self._gov_min = 1 << 30
         self.stats = PlayoutStats()
@@ -148,11 +150,15 @@ class PlayoutBuffer:
         self._govern_locked()
         self.stats.chunks_played += 1
         chunk = self._q.popleft()
+        if self._splice.pending:
+            chunk = self._splice.process(chunk)
         if self._need_fade:
             self._need_fade = False
             chunk = chunk.copy()
             k = min(FADE_SAMPLES, chunk.size)
             chunk[:k] *= np.arange(1, k + 1, dtype=np.float32) / (k + 1)
+        if chunk.size >= 2:
+            self._last_out = (float(chunk[-2]), float(chunk[-1]))
         return chunk
 
     def _govern_locked(self) -> None:
@@ -177,6 +183,7 @@ class PlayoutBuffer:
             if energy[i] <= QUIET_MEAN_ABS:
                 del self._q[i]
                 self.stats.dropped_latency += 1
+                self._splice.reset_to(self._last_out)  # blend the cut on the next chunk
         self._reset_governor()
 
     def _reset_governor(self) -> None:
@@ -195,3 +202,30 @@ class PlayoutBuffer:
             self._cur = None
             self._primed = False
             self._reset_governor()
+
+
+class _Splice:
+    """One-shot de-click after the governor removes a chunk from the middle of the stream."""
+
+    RAMP = 240  # 5 ms at 48 kHz
+    THRESHOLD = 0.02
+
+    def __init__(self):
+        self.pending = False
+        self._prev = self._last = 0.0
+
+    def reset_to(self, last_two: tuple[float, float]) -> None:
+        self._prev, self._last = last_two
+        self.pending = True
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        self.pending = False
+        if chunk.size == 0:
+            return chunk
+        step = float(chunk[0]) - (self._last + (self._last - self._prev))
+        if abs(step) <= self.THRESHOLD:
+            return chunk
+        chunk = chunk.copy()
+        k = min(self.RAMP, chunk.size)
+        chunk[:k] -= step * (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, k))).astype(np.float32)
+        return chunk

@@ -40,7 +40,7 @@ from typing import Callable
 import numpy as np
 
 from .config import VERSION, loki_home
-from .dsp import DEVICE_RATE, ENGINE_RATE, Decimator, Interpolator
+from .dsp import DEVICE_RATE, ENGINE_RATE, Decimator, Interpolator, JoinSmoother
 from .playout import LIVE_PRIME_CHUNKS, LIVE_SLACK_CHUNKS, PlayoutBuffer
 
 HDR = struct.Struct("<2sBBI")
@@ -49,6 +49,7 @@ HELLO, AUDIO, STATUS, AUDIO_OUT, VOICES, SET_VOICE = 1, 2, 3, 4, 5, 6
 MAX_FRAME = 1 << 20
 IDLE_PAUSE_S = 4.0  # no audio from OBS this long (filter off, source muted, OBS closed) -> end the session, stop billing
 RESTART_DELAY_S = 3.0
+VOICES_REFRESH_S = 30.0  # re-read the voice list so a voice added with `voice-add` shows up in OBS
 FATAL_HINTS = ("out of Loki minutes", "sign in again", "isn't allowed")
 
 ENGINE_CHUNK = 2560  # 160 ms @ 16 kHz, the worker's input frame
@@ -88,6 +89,7 @@ class BridgePipeline:
     def __init__(self, prime_chunks: int = LIVE_PRIME_CHUNKS, slack_chunks: int = LIVE_SLACK_CHUNKS):
         self.dec = Decimator()
         self.interp = Interpolator()
+        self.joins = JoinSmoother()
         # Hard cap on queued audio: prime + slack + 2 chunks (700 ms on the default "low" setting).
         self.out_buf = PlayoutBuffer(prime_chunks=prime_chunks, slack_chunks=slack_chunks,
                                      max_lag_chunks=prime_chunks + slack_chunks + 2)
@@ -119,11 +121,14 @@ class BridgePipeline:
         return f
 
     def deliver(self, pcm: np.ndarray, rate: int = ENGINE_RATE):
+        if rate == ENGINE_RATE:
+            pcm = self.joins.process(pcm)  # de-click worker window joins (OBS path only)
         y = self.interp.process(pcm) if rate == ENGINE_RATE else np.asarray(pcm, dtype=np.float32)
         self.out_buf.push(y)
 
     def stop(self):
         self.capturing = False
+        self.joins.reset()
         self.out_buf.clear()  # muted again until the next session primes
 
     def snapshot(self) -> dict:
@@ -184,10 +189,12 @@ class ObsBridge:
         self.emit({"type": "status", "text": f"Loki for OBS is listening on {self.host}:{self.port} ({path})."})
         self.emit({"type": "status", "text": "In OBS: right-click your mic source > Filters > + > Loki Voice."})
         watch = asyncio.create_task(self._watchdog(stop))
+        voices = asyncio.create_task(self._voices_refresher(stop))
         try:
             await stop.wait()
         finally:
             watch.cancel()
+            voices.cancel()
             await self._stop_session()
             server.close()
             if self._writer is not None:
@@ -254,6 +261,21 @@ class ObsBridge:
             self.voice_id = self._voices_cache[0]["id"]
             self.state["voice_id"] = self.voice_id
         self._send(jframe(VOICES, {"voices": self._voices_cache, "selected": self.voice_id}))
+
+    async def _voices_refresher(self, stop: asyncio.Event):
+        """While OBS is connected, re-read the voice list now and then; resend it only if it changed."""
+        while not stop.is_set():
+            await asyncio.sleep(VOICES_REFRESH_S)
+            if self._writer is None:
+                continue
+            try:
+                fresh = [{"id": v.id, "name": v.name} for v in await asyncio.to_thread(self.list_voices)]
+            except Exception:
+                continue  # keep the old list; the next try may work
+            if fresh and fresh != self._voices_cache:
+                self._voices_cache = fresh
+                self._send(jframe(VOICES, {"voices": fresh, "selected": self.voice_id}))
+                self.emit({"type": "status", "text": f"Voice list updated ({len(fresh)} voices)."})
 
     # ---- lifecycle --------------------------------------------------------
     async def _watchdog(self, stop: asyncio.Event):

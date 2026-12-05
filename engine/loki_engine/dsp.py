@@ -91,3 +91,43 @@ def pcm16_to_float(b: bytes) -> np.ndarray:
 
 def rms(x: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) if x.size else 0.0
+
+
+class JoinSmoother:
+    """Removes the click at a join between two independently made audio blocks.
+
+    The cloud worker converts speech in windows; when consecutive windows don't
+    line up, the waveform jumps at the join and OBS hears a pop. We predict the
+    next sample from the last two (linear continuation) and, if the new block
+    starts far from it, blend the step out over a few milliseconds with a
+    raised-cosine ramp. Continuous audio is left untouched (the step is tiny).
+    Desktop/OBS only; the Android app and the worker are not involved.
+    """
+
+    def __init__(self, ramp: int = 80, threshold: float = 0.02):
+        self.ramp = ramp                # 80 samples = 5 ms at 16 kHz
+        self.threshold = threshold      # about -34 dBFS: below this a step is inaudible
+        self._prev = 0.0
+        self._last: float | None = None
+        self.fixed = 0
+        self._w = (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, ramp))).astype(np.float32)
+
+    def reset(self) -> None:
+        self._last = None
+        self._prev = 0.0
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float32).reshape(-1)
+        if x.size == 0:
+            return x
+        if self._last is not None:
+            predicted = self._last + (self._last - self._prev)
+            step = float(x[0]) - predicted
+            if abs(step) > self.threshold:
+                x = x.copy()
+                k = min(self.ramp, x.size)
+                x[:k] -= step * self._w[:k]
+                self.fixed += 1
+        self._prev = float(x[-2]) if x.size >= 2 else (self._last if self._last is not None else 0.0)
+        self._last = float(x[-1])
+        return x

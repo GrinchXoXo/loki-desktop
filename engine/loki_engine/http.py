@@ -45,6 +45,8 @@ def request(
     *,
     json_body: Any = None,
     form: dict | None = None,
+    raw: bytes | None = None,
+    raw_type: str = "application/octet-stream",
     headers: dict | None = None,
     timeout: float = 30.0,
 ) -> HttpResponse:
@@ -53,6 +55,9 @@ def request(
     if json_body is not None:
         data = json.dumps(json_body).encode()
         h["Content-Type"] = "application/json"
+    elif raw is not None:
+        data = raw
+        h["Content-Type"] = raw_type
     elif form is not None:
         data = urllib.parse.urlencode(form).encode()
         h["Content-Type"] = "application/x-www-form-urlencoded"

@@ -75,16 +75,21 @@ class LokiApi:
         # the admin console can split users, minutes and revenue by product.
         self.client = client
 
-    def _call(self, method: str, path: str, body=None, timeout: float = 30.0, _retry_auth=True):
+    def _call(self, method: str, path: str, body=None, timeout: float = 30.0, _retry_auth=True,
+              raw: bytes | None = None, raw_type: str = ""):
         headers = {
             "Authorization": f"Bearer {self.auth.id_token()}",
             "X-Loki-Device": self._device,
             "X-Loki-Client": self.client,
         }
-        r = http.request(method, self.cfg.api + path.lstrip("/"), json_body=body, headers=headers, timeout=timeout)
+        if raw is not None:
+            r = http.request(method, self.cfg.api + path.lstrip("/"), raw=raw, raw_type=raw_type,
+                             headers=headers, timeout=timeout)
+        else:
+            r = http.request(method, self.cfg.api + path.lstrip("/"), json_body=body, headers=headers, timeout=timeout)
         if r.status == 401 and _retry_auth:
             self.auth.id_token(force_refresh=True)
-            return self._call(method, path, body, timeout, _retry_auth=False)
+            return self._call(method, path, body, timeout, _retry_auth=False, raw=raw, raw_type=raw_type)
         return r
 
     @staticmethod
@@ -124,6 +129,25 @@ class LokiApi:
         ]
 
     # ---- sessions ----
+    def create_voice(self, name: str, wav: bytes, source_type: str = "RECORDED") -> Voice:
+        """Same endpoint as the app's "Create voice": multipart WAV (mono 16 kHz PCM16, 45-60 s)."""
+        import secrets as _s
+
+        boundary = "----loki" + _s.token_hex(12)
+        parts = []
+        for k, v in (("name", name), ("source_type", source_type)):
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="voice.wav"\r\n'
+                     f"Content-Type: audio/wav\r\n\r\n".encode() + wav + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        r = self._call("POST", "v1/voices", raw=b"".join(parts), raw_type=f"multipart/form-data; boundary={boundary}",
+                       timeout=120.0)
+        if r.status not in (200, 201):
+            self._raise(r, retryable=r.status >= 500)
+        v = r.body or {}
+        return Voice(id=v.get("id", ""), name=v.get("name", name), description=v.get("description", "") or "",
+                     owner_type=v.get("owner_type", ""), status=v.get("status", ""))
+
     def start_session(
         self,
         voice_id: str,
